@@ -1,0 +1,311 @@
+name: docker-gs-pi-drift
+run-name: ${{ inputs.request || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
+on:
+  schedule:
+    - cron: 23 * * * *
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: The environment to check now
+        type: choice
+        required: true
+        options:
+          - dev
+      request:
+        description: A name for the run, set when Drift starts it, so the run can be followed
+        type: string
+        required: false
+        default: ""
+      discard:
+        description: "A resource outside the code to delete, by its ID: started from Drift after approval"
+        type: string
+        required: false
+        default: ""
+      events:
+        description: "Set up live changes: started from Drift when turned on"
+        type: boolean
+        required: false
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: drift
+  cancel-in-progress: false
+jobs:
+  act-dev:
+    name: Act in dev
+    runs-on: ubuntu-latest
+    if: inputs.environment == 'dev' && (inputs.discard != '' || inputs.events)
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 60
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: "true"
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the deployment freeze
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |-
+          ENVIRONMENT="${FREEZE_ENVIRONMENT:-}"
+          BASE="${ENVIRONMENT%-runs}"
+          NOW="$(date -u +%s)"
+          FROZEN=""
+          UNTIL=""
+          OPENED=""
+          STALE=""
+          READ=""
+          BROKEN=""
+          set -f
+          OLD_IFS="$IFS"
+          IFS=";"
+          for RECORD in ${DEPLOY_FREEZE:-}; do
+            IFS=","
+            set -- $RECORD
+            IFS=";"
+            case "$1" in until) TIMES="${2:-x}" ;; open) TIMES="${3:-x}" ;; freeze) TIMES="${3:-x}${4:-x}" ;; *) TIMES=x ;; esac
+            case "$TIMES" in *[!0-9]*) BROKEN=yes; continue ;; esac
+            READ=yes
+            if [ "$1" = until ]; then if [ "$NOW" -ge "$2" ]; then STALE=yes; fi; continue; fi
+            case "|$2|" in *"|$ENVIRONMENT|"*|*"|$BASE|"*|*"|*|"*) ;; *) continue ;; esac
+            if [ "$1" = freeze ] && [ "$NOW" -ge "$3" ] && [ "$NOW" -lt "$4" ]; then FROZEN="$5"; UNTIL="$4"; fi
+            if [ "$1" = open ] && [ "$NOW" -lt "$3" ]; then OPENED="$4"; fi
+          done
+          IFS="$OLD_IFS"
+          if [ -n "${DEPLOY_FREEZE:-}" ] && { [ -n "$BROKEN" ] || [ -z "$READ" ]; }; then echo "Deployments are frozen for $ENVIRONMENT: DEPLOY_FREEZE cannot be read, so nothing was deployed. Select Send to the repository under Health, Approvals, Freeze windows."; exit 1; fi
+          if [ -n "$STALE" ]; then echo "The deployment freeze list is out of date: select Send to the repository under Health, Approvals, Freeze windows."; fi
+          if [ -z "$FROZEN" ]; then echo "No deployment freeze for $ENVIRONMENT"; exit 0; fi
+          if [ -n "$OPENED" ]; then echo "Emergency exception: $ENVIRONMENT opened by $OPENED during $FROZEN"; exit 0; fi
+          UNTIL_TEXT="$(date -u -d "@$UNTIL" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$UNTIL seconds since 1970 UTC")"
+          echo "Deployments are frozen for $ENVIRONMENT: $FROZEN, until $UNTIL_TEXT. Nothing was deployed. Deploy after the freeze, or ask an owner or admin for an emergency exception."
+          exit 1
+      - name: Check the settings
+        env:
+          SETTING_TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          SETTING_TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          SETTING_AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          SETTING_AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SETTING_AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |-
+          MISSING=""
+          [ -n "${SETTING_TF_STATE_RESOURCE_GROUP:-}" ] || MISSING="$MISSING TF_STATE_RESOURCE_GROUP"
+          [ -n "${SETTING_TF_STATE_STORAGE_ACCOUNT:-}" ] || MISSING="$MISSING TF_STATE_STORAGE_ACCOUNT"
+          [ -n "${SETTING_AZURE_CLIENT_ID:-}" ] || MISSING="$MISSING AZURE_CLIENT_ID"
+          [ -n "${SETTING_AZURE_TENANT_ID:-}" ] || MISSING="$MISSING AZURE_TENANT_ID"
+          [ -n "${SETTING_AZURE_SUBSCRIPTION_ID:-}" ] || MISSING="$MISSING AZURE_SUBSCRIPTION_ID"
+          if [ -n "$MISSING" ]; then
+            echo "::error title=Set up needed::These settings are not set:$MISSING. Nothing was planned or changed. Open the project’s Infrastructure step and select Set it up for me on Roles, or on Pull request while the plan is not confirmed (where it does not show yet, the page says how to have it): it creates what your cloud and GitHub lack, saves these settings and runs this again."
+            exit 1
+          fi
+          echo "Every setting this job reads is set"
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: terraform init
+        run: |-
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=docker-gs-pi-dev.tfstate" \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true"
+      - name: terraform plan, refresh only, as JSON
+        run: |-
+          terraform plan -refresh-only -input=false -lock=false -out=drift.tfplan -var-file=env/dev.tfvars
+          terraform show -json drift.tfplan > "$GITHUB_WORKSPACE/found.json"
+      - &a1
+        name: Azure login (OIDC, no secrets)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Delete the approved resource outside the code
+        if: inputs.discard != ''
+        env:
+          DISCARD: ${{ inputs.discard }}
+        run: |-
+          if jq -e --arg id "$DISCARD" '[.prior_state.values.root_module? | recurse(.child_modules[]?) | .resources[]? | select(.mode == "managed") | .values.id? | strings | ascii_downcase] | any(. == ($id | ascii_downcase))' "$GITHUB_WORKSPACE/found.json" > /dev/null; then
+            echo "::error::$DISCARD is managed by the code: restore or change it in the code instead"
+            exit 1
+          fi
+          group="$(jq -rn --arg id "$DISCARD" '$id | capture("/resourceGroups/(?<g>[^/]+)/"; "i").g | ascii_downcase')"
+          if ! jq -e --arg g "$group" '[.prior_state.values.root_module? | recurse(.child_modules[]?) | .resources[]? | select(.mode == "managed") | .values.id? | strings | capture("^/subscriptions/[^/]+/resourceGroups/(?<g>[^/]+)"; "i").g | ascii_downcase] | any(. == $g)' "$GITHUB_WORKSPACE/found.json" > /dev/null; then
+            echo "::error::$DISCARD is not in a resource group of this environment: nothing was deleted"
+            exit 1
+          fi
+          az resource delete --ids "$DISCARD"
+          echo "Deleted $DISCARD, as approved on Drift." >> "$GITHUB_STEP_SUMMARY"
+      - &a2
+        name: List the cloud’s resources
+        run: |-
+          echo "[]" > "$GITHUB_WORKSPACE/inventory.json"
+          jq -r '[.prior_state.values.root_module? | recurse(.child_modules[]?) | .resources[]? | select(.mode == "managed") | .values.id? | strings | capture("^/subscriptions/[^/]+/resourceGroups/(?<group>[^/]+)"; "i").group | ascii_downcase] | unique | .[:20][]' "$GITHUB_WORKSPACE/found.json" > "$RUNNER_TEMP/groups.txt"
+          while IFS= read -r group; do
+            if az resource list --resource-group "$group" --query '[].{id:id,name:name,type:type,location:location,resourceGroup:resourceGroup,createdBy:systemData.createdBy,lastModifiedBy:systemData.lastModifiedBy}' -o json > "$RUNNER_TEMP/group.json"; then
+              jq -s "add" "$GITHUB_WORKSPACE/inventory.json" "$RUNNER_TEMP/group.json" > "$RUNNER_TEMP/listed.json"
+              mv "$RUNNER_TEMP/listed.json" "$GITHUB_WORKSPACE/inventory.json"
+            else
+              echo "::warning::The resources of $group could not be listed"
+            fi
+          done < "$RUNNER_TEMP/groups.txt"
+      - name: Send changes as they happen
+        if: inputs.events
+        env:
+          DRIFT_EVENTS_URL: ${{ vars.DRIFT_EVENTS_URL }}
+          DRIFT_EVENTS_KEY: ${{ secrets.DRIFT_EVENTS_KEY }}
+          DRIFT_PIPELINE: ${{ vars.AZURE_CLIENT_ID }}
+        run: |-
+          if [ ! -s "$RUNNER_TEMP/groups.txt" ]; then
+            echo "No resource group to follow yet: changes are sent as they happen once the code manages one."
+            exit 0
+          fi
+          skip() {
+            echo "::warning::Changes in dev are not sent as they happen: the identity it signs in as needs the EventGrid Contributor role on the subscription, and Microsoft.EventGrid registered there."
+            exit 0
+          }
+          subscription="$(az account show --query id -o tsv)" || skip
+          source="/subscriptions/$subscription"
+          topic="$(az eventgrid system-topic list --query "[?source=='$source'] | [0].name" -o tsv)" || skip
+          group="$(az eventgrid system-topic list --query "[?source=='$source'] | [0].resourceGroup" -o tsv)" || skip
+          if [ -z "$topic" ]; then
+            topic="drift-events-$subscription"
+            group="$(head -n 1 "$RUNNER_TEMP/groups.txt")"
+            az eventgrid system-topic create --name "$topic" --resource-group "$group" --location global --topic-type Microsoft.Resources.Subscriptions --source "$source" -o none || skip
+          fi
+          prefixes="$(sed "s|^|$source/resourceGroups/|" "$RUNNER_TEMP/groups.txt" | tr '\n' ' ')"
+          # Each group the code manages is one prefix: the words are meant to split.
+          # shellcheck disable=SC2086
+          name="drift-$(printf %s "$DRIFT_EVENTS_URL" | sha256sum | cut -c1-40)"
+          az eventgrid system-topic event-subscription create --name "$name" --system-topic-name "$topic" --resource-group "$group" --endpoint "$DRIFT_EVENTS_URL" --endpoint-type webhook --included-event-types Microsoft.Resources.ResourceWriteSuccess Microsoft.Resources.ResourceDeleteSuccess Microsoft.Resources.ResourceActionSuccess --advanced-filter subject StringBeginsWith $prefixes --delivery-attribute-mapping x-drift-key static "$DRIFT_EVENTS_KEY" true --delivery-attribute-mapping x-drift-pipeline static "$DRIFT_PIPELINE" false --max-delivery-attempts 30 --event-ttl 1440 -o none || skip
+          echo "Changes in dev's resource groups now reach the drift check as they happen." >> "$GITHUB_STEP_SUMMARY"
+  drift-dev:
+    name: Drift in dev
+    runs-on: ubuntu-latest
+    needs: act-dev
+    if: "!failure() && !cancelled() && (github.event_name == 'schedule' || inputs.environment == 'dev')"
+    environment: dev-plan
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 60
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: "true"
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the deployment freeze
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |-
+          ENVIRONMENT="${FREEZE_ENVIRONMENT:-}"
+          BASE="${ENVIRONMENT%-runs}"
+          NOW="$(date -u +%s)"
+          FROZEN=""
+          UNTIL=""
+          OPENED=""
+          STALE=""
+          READ=""
+          BROKEN=""
+          set -f
+          OLD_IFS="$IFS"
+          IFS=";"
+          for RECORD in ${DEPLOY_FREEZE:-}; do
+            IFS=","
+            set -- $RECORD
+            IFS=";"
+            case "$1" in until) TIMES="${2:-x}" ;; open) TIMES="${3:-x}" ;; freeze) TIMES="${3:-x}${4:-x}" ;; *) TIMES=x ;; esac
+            case "$TIMES" in *[!0-9]*) BROKEN=yes; continue ;; esac
+            READ=yes
+            if [ "$1" = until ]; then if [ "$NOW" -ge "$2" ]; then STALE=yes; fi; continue; fi
+            case "|$2|" in *"|$ENVIRONMENT|"*|*"|$BASE|"*|*"|*|"*) ;; *) continue ;; esac
+            if [ "$1" = freeze ] && [ "$NOW" -ge "$3" ] && [ "$NOW" -lt "$4" ]; then FROZEN="$5"; UNTIL="$4"; fi
+            if [ "$1" = open ] && [ "$NOW" -lt "$3" ]; then OPENED="$4"; fi
+          done
+          IFS="$OLD_IFS"
+          if [ -n "${DEPLOY_FREEZE:-}" ] && { [ -n "$BROKEN" ] || [ -z "$READ" ]; }; then echo "Deployments are frozen for $ENVIRONMENT: DEPLOY_FREEZE cannot be read, so nothing was deployed. Select Send to the repository under Health, Approvals, Freeze windows."; exit 1; fi
+          if [ -n "$STALE" ]; then echo "The deployment freeze list is out of date: select Send to the repository under Health, Approvals, Freeze windows."; fi
+          if [ -z "$FROZEN" ]; then echo "No deployment freeze for $ENVIRONMENT"; exit 0; fi
+          if [ -n "$OPENED" ]; then echo "Emergency exception: $ENVIRONMENT opened by $OPENED during $FROZEN"; exit 0; fi
+          UNTIL_TEXT="$(date -u -d "@$UNTIL" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$UNTIL seconds since 1970 UTC")"
+          echo "Deployments are frozen for $ENVIRONMENT: $FROZEN, until $UNTIL_TEXT. Nothing was deployed. Deploy after the freeze, or ask an owner or admin for an emergency exception."
+          exit 1
+      - name: Check the settings
+        env:
+          SETTING_TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          SETTING_TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          SETTING_AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          SETTING_AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SETTING_AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |-
+          MISSING=""
+          [ -n "${SETTING_TF_STATE_RESOURCE_GROUP:-}" ] || MISSING="$MISSING TF_STATE_RESOURCE_GROUP"
+          [ -n "${SETTING_TF_STATE_STORAGE_ACCOUNT:-}" ] || MISSING="$MISSING TF_STATE_STORAGE_ACCOUNT"
+          [ -n "${SETTING_AZURE_CLIENT_ID:-}" ] || MISSING="$MISSING AZURE_CLIENT_ID"
+          [ -n "${SETTING_AZURE_TENANT_ID:-}" ] || MISSING="$MISSING AZURE_TENANT_ID"
+          [ -n "${SETTING_AZURE_SUBSCRIPTION_ID:-}" ] || MISSING="$MISSING AZURE_SUBSCRIPTION_ID"
+          if [ -n "$MISSING" ]; then
+            echo "::error title=Set up needed::These settings are not set:$MISSING. Nothing was planned or changed. Open the project’s Infrastructure step and select Set it up for me on Roles, or on Pull request while the plan is not confirmed (where it does not show yet, the page says how to have it): it creates what your cloud and GitHub lack, saves these settings and runs this again."
+            exit 1
+          fi
+          echo "Every setting this job reads is set"
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: terraform init
+        run: |-
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=docker-gs-pi-dev.tfstate" \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true"
+      - name: terraform plan, refresh only, as JSON
+        run: |-
+          terraform plan -refresh-only -input=false -lock=false -out=drift.tfplan -var-file=env/dev.tfvars
+          terraform show -json drift.tfplan > "$GITHUB_WORKSPACE/found.json"
+      - *a1
+      - *a2
+      - name: Keep names only
+        env:
+          DRIFT_TOOL: terraform
+          DRIFT_CLOUD: azure
+          DRIFT_PIPELINE: ""
+        run: |-
+          jq --arg tool "$DRIFT_TOOL" --arg cloud "$DRIFT_CLOUD" --arg pipeline "${DRIFT_PIPELINE-${ARM_CLIENT_ID:-}}" --slurpfile inventory "$GITHUB_WORKSPACE/inventory.json" '{drift_check: 1, tool: $tool, cloud: $cloud, pipeline: ([$pipeline] | map(select(. != ""))), state: {resource_drift: [.resource_drift[]? | select(.mode == "managed") | . as $r | {address, mode, type, module_address, change: {actions: .change.actions, before: {id: (($r.change.before // {}).id)}, changed: (if (.change.actions | index("delete")) then [] else ((($r.change.before // {}) + ($r.change.after // {})) | keys | map(select((($r.change.before // {})[.] != ($r.change.after // {})[.])))) end)}}], prior_state: {values: {root_module: {resources: [.prior_state.values.root_module? | recurse(.child_modules[]?) | .resources[]? | select(.mode == "managed") | {mode, values: {id: .values.id}}]}}}}, inventory: $inventory[0]}' "$GITHUB_WORKSPACE/found.json" > "$GITHUB_WORKSPACE/drift.json"
+          rm -f "$GITHUB_WORKSPACE/inventory.json"
+          rm -f "$GITHUB_WORKSPACE/found.json"
+      - name: Keep the report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: drift-dev
+          path: drift.json
+          retention-days: 30
+      - name: Say what changed
+        run: |-
+          count="$(jq '(.state.resource_drift | length) + ([(.inventory // [])[].id | ascii_downcase] - [.state.prior_state.values.root_module.resources[].values.id | strings | ascii_downcase] | length)' "$GITHUB_WORKSPACE/drift.json")"
+          echo "$count changes outside Terraform in dev. The drift check reads this run's report itself: the AI decides each change and writes its fix." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$count" -gt 0 ]; then echo "::warning::$count changes outside Terraform in dev"; fi

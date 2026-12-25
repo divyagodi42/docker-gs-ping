@@ -1,0 +1,138 @@
+name: docker-gs-pi-destroy-infrastructure
+run-name: ${{ inputs.action == 'remove' && 'Remove' || 'Preview removal of' }} ${{ inputs.environment }}
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: The environment
+        type: choice
+        required: true
+        options:
+          - dev
+      action:
+        description: preview lists what goes and changes nothing; remove removes it
+        type: choice
+        required: true
+        default: preview
+        options:
+          - preview
+          - remove
+      confirm:
+        description: "To remove: the environment’s name again"
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: destroy-infrastructure
+  cancel-in-progress: false
+jobs:
+  remove-dev:
+    name: Remove dev
+    runs-on: ubuntu-latest
+    if: inputs.environment == 'dev' && (inputs.action == 'preview' || inputs.confirm == 'dev')
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 60
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: "true"
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the deployment freeze
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |-
+          ENVIRONMENT="${FREEZE_ENVIRONMENT:-}"
+          BASE="${ENVIRONMENT%-runs}"
+          NOW="$(date -u +%s)"
+          FROZEN=""
+          UNTIL=""
+          OPENED=""
+          STALE=""
+          READ=""
+          BROKEN=""
+          set -f
+          OLD_IFS="$IFS"
+          IFS=";"
+          for RECORD in ${DEPLOY_FREEZE:-}; do
+            IFS=","
+            set -- $RECORD
+            IFS=";"
+            case "$1" in until) TIMES="${2:-x}" ;; open) TIMES="${3:-x}" ;; freeze) TIMES="${3:-x}${4:-x}" ;; *) TIMES=x ;; esac
+            case "$TIMES" in *[!0-9]*) BROKEN=yes; continue ;; esac
+            READ=yes
+            if [ "$1" = until ]; then if [ "$NOW" -ge "$2" ]; then STALE=yes; fi; continue; fi
+            case "|$2|" in *"|$ENVIRONMENT|"*|*"|$BASE|"*|*"|*|"*) ;; *) continue ;; esac
+            if [ "$1" = freeze ] && [ "$NOW" -ge "$3" ] && [ "$NOW" -lt "$4" ]; then FROZEN="$5"; UNTIL="$4"; fi
+            if [ "$1" = open ] && [ "$NOW" -lt "$3" ]; then OPENED="$4"; fi
+          done
+          IFS="$OLD_IFS"
+          if [ -n "${DEPLOY_FREEZE:-}" ] && { [ -n "$BROKEN" ] || [ -z "$READ" ]; }; then echo "Deployments are frozen for $ENVIRONMENT: DEPLOY_FREEZE cannot be read, so nothing was deployed. Select Send to the repository under Health, Approvals, Freeze windows."; exit 1; fi
+          if [ -n "$STALE" ]; then echo "The deployment freeze list is out of date: select Send to the repository under Health, Approvals, Freeze windows."; fi
+          if [ -z "$FROZEN" ]; then echo "No deployment freeze for $ENVIRONMENT"; exit 0; fi
+          if [ -n "$OPENED" ]; then echo "Emergency exception: $ENVIRONMENT opened by $OPENED during $FROZEN"; exit 0; fi
+          UNTIL_TEXT="$(date -u -d "@$UNTIL" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$UNTIL seconds since 1970 UTC")"
+          echo "Deployments are frozen for $ENVIRONMENT: $FROZEN, until $UNTIL_TEXT. Nothing was deployed. Deploy after the freeze, or ask an owner or admin for an emergency exception."
+          exit 1
+      - name: Check the settings
+        env:
+          SETTING_TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          SETTING_TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          SETTING_AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          SETTING_AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SETTING_AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |-
+          MISSING=""
+          [ -n "${SETTING_TF_STATE_RESOURCE_GROUP:-}" ] || MISSING="$MISSING TF_STATE_RESOURCE_GROUP"
+          [ -n "${SETTING_TF_STATE_STORAGE_ACCOUNT:-}" ] || MISSING="$MISSING TF_STATE_STORAGE_ACCOUNT"
+          [ -n "${SETTING_AZURE_CLIENT_ID:-}" ] || MISSING="$MISSING AZURE_CLIENT_ID"
+          [ -n "${SETTING_AZURE_TENANT_ID:-}" ] || MISSING="$MISSING AZURE_TENANT_ID"
+          [ -n "${SETTING_AZURE_SUBSCRIPTION_ID:-}" ] || MISSING="$MISSING AZURE_SUBSCRIPTION_ID"
+          if [ -n "$MISSING" ]; then
+            echo "::error title=Set up needed::These settings are not set:$MISSING. Nothing was planned or changed. Open the project’s Infrastructure step and select Set it up for me on Roles, or on Pull request while the plan is not confirmed (where it does not show yet, the page says how to have it): it creates what your cloud and GitHub lack, saves these settings and runs this again."
+            exit 1
+          fi
+          echo "Every setting this job reads is set"
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: terraform init
+        run: |-
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=docker-gs-pi-dev.tfstate" \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true"
+      - name: What will be removed
+        id: preview
+        run: |-
+          terraform plan -destroy -input=false -var-file=env/dev.tfvars -out=tfplan
+          {
+            echo "### What will be removed from dev"
+            terraform show -json tfplan | jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | "- " + .address'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove what this environment owns
+        if: inputs.action == 'remove' && steps.preview.outputs.nothing != 'true'
+        run: terraform apply -input=false tfplan
+      - name: What stays
+        run: |-
+          {
+            echo "### What stays"
+            echo "- Common resources this environment used: Terraform only reads them."
+            echo "- Its resource group, with the pipeline’s roles on it: Terraform only reads it, so applying again needs nothing new."
+            echo "- The images in the container registry."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,21 @@
+# Checkov reads this file when the pipeline scans infra/. The checks below are trade-offs of the
+# confirmed plan, each with its reason; every other check runs, and any finding fails the scan.
+# Take a check off the list once the Terraform meets it.
+skip-check:
+  # No private network: the plan keeps no data of its own. Key Vault is reached over its public
+  # endpoint, with Microsoft Entra sign-in only.
+  - CKV_AZURE_189 # Key Vault without public network access
+  - CKV_AZURE_109 # Key Vault firewall rules
+  - CKV2_AZURE_32 # Key Vault private endpoint
+  # The Container Registry is on the Basic or Standard tier: private endpoints, geo-replication,
+  # zone redundancy, quarantine, content trust, retention and dedicated data endpoints are Premium
+  # features, and image scanning comes with Microsoft Defender for Containers. The app pulls images
+  # with its identity.
+  - CKV_AZURE_139 # Container Registry without public network access
+  - CKV_AZURE_163 # Image vulnerability scanning
+  - CKV_AZURE_164 # Signed (trusted) images
+  - CKV_AZURE_165 # Geo-replication
+  - CKV_AZURE_166 # Image quarantine
+  - CKV_AZURE_167 # Retention of untagged manifests
+  - CKV_AZURE_233 # Zone redundancy
+  - CKV_AZURE_237 # Dedicated data endpoints
