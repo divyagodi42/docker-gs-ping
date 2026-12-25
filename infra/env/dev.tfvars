@@ -1,0 +1,9 @@
+name           = "docker-gs-pi"
+environment    = "dev"
+location       = "southindia"
+app_cpu        = 0.25
+app_memory     = "0.5Gi"
+min_replicas   = 0
+max_replicas   = 2
+registry_sku   = "Basic"
+monthly_budget = 50

@@ -1,0 +1,514 @@
+name: docker-gs-pi-infrastructure
+run-name: ${{ inputs.request || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
+on:
+  push:
+    branches:
+      - main
+    paths: &a1
+      - infra/**
+  pull_request:
+    branches:
+      - main
+    paths: *a1
+  workflow_dispatch:
+    inputs:
+      request:
+        description: A name for the run, set when Drift starts it, so the run can be followed
+        type: string
+        required: false
+        default: ""
+      confirm_data_loss:
+        description: "Only to destroy or replace a database, storage, cache, vault, queue or event stream on purpose: type the environment’s name"
+        type: string
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - &a2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+      - name: terraform fmt -check -recursive
+        run: terraform fmt -check -recursive
+      - name: tflint --init
+        run: tflint --init
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: tflint --recursive
+        run: tflint --recursive
+      - name: terraform init -backend=false -input=false
+        run: terraform init -backend=false -input=false
+      - name: terraform validate
+        run: terraform validate
+  security:
+    name: Security scan
+    runs-on: ubuntu-latest
+    needs:
+      - validate
+    timeout-minutes: 60
+    steps:
+      - *a2
+      - name: Checkov scan
+        run: mkdir -p findings/scan && chmod 777 findings/scan && python3 -m venv $HOME/.checkov && $HOME/.checkov/bin/pip install --quiet checkov==3.3.27 && $HOME/.checkov/bin/checkov -d infra --quiet --compact -o cli -o sarif --output-file-path console,findings/scan/iac.sarif
+      - name: Keep the findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-findings-${{ github.job }}
+          path: findings/
+          retention-days: 30
+          if-no-files-found: ignore
+  infra:
+    name: Plan
+    runs-on: ubuntu-latest
+    needs:
+      - security
+    if: github.event_name == 'pull_request'
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 60
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: "true"
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - *a2
+      - name: Check the deployment freeze
+        if: github.event_name != 'pull_request'
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |-
+          ENVIRONMENT="${FREEZE_ENVIRONMENT:-}"
+          BASE="${ENVIRONMENT%-runs}"
+          NOW="$(date -u +%s)"
+          FROZEN=""
+          UNTIL=""
+          OPENED=""
+          STALE=""
+          READ=""
+          BROKEN=""
+          set -f
+          OLD_IFS="$IFS"
+          IFS=";"
+          for RECORD in ${DEPLOY_FREEZE:-}; do
+            IFS=","
+            set -- $RECORD
+            IFS=";"
+            case "$1" in until) TIMES="${2:-x}" ;; open) TIMES="${3:-x}" ;; freeze) TIMES="${3:-x}${4:-x}" ;; *) TIMES=x ;; esac
+            case "$TIMES" in *[!0-9]*) BROKEN=yes; continue ;; esac
+            READ=yes
+            if [ "$1" = until ]; then if [ "$NOW" -ge "$2" ]; then STALE=yes; fi; continue; fi
+            case "|$2|" in *"|$ENVIRONMENT|"*|*"|$BASE|"*|*"|*|"*) ;; *) continue ;; esac
+            if [ "$1" = freeze ] && [ "$NOW" -ge "$3" ] && [ "$NOW" -lt "$4" ]; then FROZEN="$5"; UNTIL="$4"; fi
+            if [ "$1" = open ] && [ "$NOW" -lt "$3" ]; then OPENED="$4"; fi
+          done
+          IFS="$OLD_IFS"
+          if [ -n "${DEPLOY_FREEZE:-}" ] && { [ -n "$BROKEN" ] || [ -z "$READ" ]; }; then echo "Deployments are frozen for $ENVIRONMENT: DEPLOY_FREEZE cannot be read, so nothing was deployed. Select Send to the repository under Health, Approvals, Freeze windows."; exit 1; fi
+          if [ -n "$STALE" ]; then echo "The deployment freeze list is out of date: select Send to the repository under Health, Approvals, Freeze windows."; fi
+          if [ -z "$FROZEN" ]; then echo "No deployment freeze for $ENVIRONMENT"; exit 0; fi
+          if [ -n "$OPENED" ]; then echo "Emergency exception: $ENVIRONMENT opened by $OPENED during $FROZEN"; exit 0; fi
+          UNTIL_TEXT="$(date -u -d "@$UNTIL" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$UNTIL seconds since 1970 UTC")"
+          echo "Deployments are frozen for $ENVIRONMENT: $FROZEN, until $UNTIL_TEXT. Nothing was deployed. Deploy after the freeze, or ask an owner or admin for an emergency exception."
+          exit 1
+      - name: Check the settings
+        env:
+          SETTING_TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          SETTING_TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          SETTING_AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          SETTING_AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SETTING_AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |-
+          MISSING=""
+          [ -n "${SETTING_TF_STATE_RESOURCE_GROUP:-}" ] || MISSING="$MISSING TF_STATE_RESOURCE_GROUP"
+          [ -n "${SETTING_TF_STATE_STORAGE_ACCOUNT:-}" ] || MISSING="$MISSING TF_STATE_STORAGE_ACCOUNT"
+          [ -n "${SETTING_AZURE_CLIENT_ID:-}" ] || MISSING="$MISSING AZURE_CLIENT_ID"
+          [ -n "${SETTING_AZURE_TENANT_ID:-}" ] || MISSING="$MISSING AZURE_TENANT_ID"
+          [ -n "${SETTING_AZURE_SUBSCRIPTION_ID:-}" ] || MISSING="$MISSING AZURE_SUBSCRIPTION_ID"
+          if [ -n "$MISSING" ]; then
+            echo "::error title=Set up needed::These settings are not set:$MISSING. Nothing was planned or changed. Open the project’s Infrastructure step and select Set it up for me on Roles, or on Pull request while the plan is not confirmed (where it does not show yet, the page says how to have it): it creates what your cloud and GitHub lack, saves these settings and runs this again."
+            exit 1
+          fi
+          echo "Every setting this job reads is set"
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: terraform init
+        run: |-
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=docker-gs-pi-dev.tfstate" \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true"
+      - name: terraform validate
+        run: terraform validate
+      - name: terraform plan
+        run: terraform plan -input=false -out=tfplan -var-file=env/dev.tfvars
+      - name: Summarize the plan
+        run: |-
+          if ! command -v jq > /dev/null; then
+            echo "jq is not on this runner, so the plan has no risk summary."
+            exit 0
+          fi
+          terraform show -json tfplan | jq -c 'def me: [.prior_state // {} | .. | objects | select(.mode? == "data") | .type as $t | .values // {} | if $t == "azurerm_client_config" then .object_id, .client_id elif $t == "aws_caller_identity" then .arn, .user_id elif $t == "aws_iam_session_context" then .arn, .issuer_arn elif $t == "google_client_openid_userinfo" then .email else empty end | strings | select(length > 0)] | unique; def only_me($me): (.replace_paths // []) as $p | .after as $a | .before as $b | ($p | length) > 0 and ($a | type) == "object" and ($b | type) == "object" and all($p[]; . as $q | $a | getpath($q) | IN($me[])) and (($a | delpaths($p)) as $x | all($x | keys[]; . as $k | $x[$k] == $b[$k])); me as $me | {changes: ([.resource_changes // [] | .[] | select(.mode == "managed" and .change.actions != ["no-op"]) | select(.change | only_me($me) | not) | {address, type, actions: .change.actions}] | .[:500]), facts: ([.resource_changes // [] | .[] | select(.mode == "managed" and (.change.actions | any(. == "create" or . == "update")) and (.change.after | type == "object")) | .change.after as $a | {address, type, region: ([$a.location, $a.region] | map(strings) | first), tags: (if ["tags_all", "tags", "labels"] | any(. as $k | $a | has($k)) then ([$a.tags_all, $a.tags, $a.labels] | map(objects) | add // {} | keys | map(ascii_downcase) | .[:50]) else null end), size: ([$a.vm_size, $a.instance_type, $a.instance_class, $a.machine_type, $a.node_type, $a.sku_name, (($a.default_node_pool // [])[0]? | .vm_size?)] | map(strings) | first), tls: ([$a.min_tls_version, $a.minimum_tls_version, $a.minimal_tls_version, $a.ssl_minimal_tls_version_enforced] | map(strings) | first), acl: ([$a.network_acls // [] | .[]? | .default_action? | strings] | first), switches: (["allow_nested_items_to_be_public", "public_network_access_enabled", "block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets", "storage_encrypted", "encrypted", "at_rest_encryption_enabled", "transit_encryption_enabled", "https_traffic_only_enabled", "enable_https_traffic_only"] | map(. as $k | select($a[$k] | type == "boolean") | {key: $k, value: $a[$k]}) | from_entries)}] | .[:500])}' > plan-changes.json
+      - name: Upload the plan’s changes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan-changes-dev
+          path: infra/plan-changes.json
+          if-no-files-found: ignore
+          retention-days: 7
+  plan-dev:
+    name: Plan dev
+    runs-on: ubuntu-latest
+    needs:
+      - security
+    if: github.ref == 'refs/heads/main'
+    environment: dev-plan
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      plan_sha256: ${{ steps.fingerprint.outputs.plan_sha256 }}
+    timeout-minutes: 60
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: "true"
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - *a2
+      - name: Check the deployment freeze
+        env:
+          FREEZE_ENVIRONMENT: dev-plan
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |-
+          ENVIRONMENT="${FREEZE_ENVIRONMENT:-}"
+          BASE="${ENVIRONMENT%-runs}"
+          NOW="$(date -u +%s)"
+          FROZEN=""
+          UNTIL=""
+          OPENED=""
+          STALE=""
+          READ=""
+          BROKEN=""
+          set -f
+          OLD_IFS="$IFS"
+          IFS=";"
+          for RECORD in ${DEPLOY_FREEZE:-}; do
+            IFS=","
+            set -- $RECORD
+            IFS=";"
+            case "$1" in until) TIMES="${2:-x}" ;; open) TIMES="${3:-x}" ;; freeze) TIMES="${3:-x}${4:-x}" ;; *) TIMES=x ;; esac
+            case "$TIMES" in *[!0-9]*) BROKEN=yes; continue ;; esac
+            READ=yes
+            if [ "$1" = until ]; then if [ "$NOW" -ge "$2" ]; then STALE=yes; fi; continue; fi
+            case "|$2|" in *"|$ENVIRONMENT|"*|*"|$BASE|"*|*"|*|"*) ;; *) continue ;; esac
+            if [ "$1" = freeze ] && [ "$NOW" -ge "$3" ] && [ "$NOW" -lt "$4" ]; then FROZEN="$5"; UNTIL="$4"; fi
+            if [ "$1" = open ] && [ "$NOW" -lt "$3" ]; then OPENED="$4"; fi
+          done
+          IFS="$OLD_IFS"
+          if [ -n "${DEPLOY_FREEZE:-}" ] && { [ -n "$BROKEN" ] || [ -z "$READ" ]; }; then echo "Deployments are frozen for $ENVIRONMENT: DEPLOY_FREEZE cannot be read, so nothing was deployed. Select Send to the repository under Health, Approvals, Freeze windows."; exit 1; fi
+          if [ -n "$STALE" ]; then echo "The deployment freeze list is out of date: select Send to the repository under Health, Approvals, Freeze windows."; fi
+          if [ -z "$FROZEN" ]; then echo "No deployment freeze for $ENVIRONMENT"; exit 0; fi
+          if [ -n "$OPENED" ]; then echo "Emergency exception: $ENVIRONMENT opened by $OPENED during $FROZEN"; exit 0; fi
+          UNTIL_TEXT="$(date -u -d "@$UNTIL" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$UNTIL seconds since 1970 UTC")"
+          echo "Deployments are frozen for $ENVIRONMENT: $FROZEN, until $UNTIL_TEXT. Nothing was deployed. Deploy after the freeze, or ask an owner or admin for an emergency exception."
+          exit 1
+      - name: Check the settings
+        env:
+          SETTING_TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          SETTING_TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          SETTING_AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          SETTING_AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SETTING_AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |-
+          MISSING=""
+          [ -n "${SETTING_TF_STATE_RESOURCE_GROUP:-}" ] || MISSING="$MISSING TF_STATE_RESOURCE_GROUP"
+          [ -n "${SETTING_TF_STATE_STORAGE_ACCOUNT:-}" ] || MISSING="$MISSING TF_STATE_STORAGE_ACCOUNT"
+          [ -n "${SETTING_AZURE_CLIENT_ID:-}" ] || MISSING="$MISSING AZURE_CLIENT_ID"
+          [ -n "${SETTING_AZURE_TENANT_ID:-}" ] || MISSING="$MISSING AZURE_TENANT_ID"
+          [ -n "${SETTING_AZURE_SUBSCRIPTION_ID:-}" ] || MISSING="$MISSING AZURE_SUBSCRIPTION_ID"
+          if [ -n "$MISSING" ]; then
+            echo "::error title=Set up needed::These settings are not set:$MISSING. Nothing was planned or changed. Open the project’s Infrastructure step and select Set it up for me on Roles, or on Pull request while the plan is not confirmed (where it does not show yet, the page says how to have it): it creates what your cloud and GitHub lack, saves these settings and runs this again."
+            exit 1
+          fi
+          echo "Every setting this job reads is set"
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: terraform init
+        run: |-
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=docker-gs-pi-dev.tfstate" \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true"
+      - name: terraform validate
+        run: terraform validate
+      - name: terraform plan
+        run: terraform plan -input=false -lock=false -out=tfplan -var-file=env/dev.tfvars
+      - name: Summarize the plan
+        run: |-
+          if ! command -v jq > /dev/null; then
+            echo "jq is not on this runner, so the plan has no risk summary."
+            exit 0
+          fi
+          terraform show -json tfplan | jq -c 'def me: [.prior_state // {} | .. | objects | select(.mode? == "data") | .type as $t | .values // {} | if $t == "azurerm_client_config" then .object_id, .client_id elif $t == "aws_caller_identity" then .arn, .user_id elif $t == "aws_iam_session_context" then .arn, .issuer_arn elif $t == "google_client_openid_userinfo" then .email else empty end | strings | select(length > 0)] | unique; def only_me($me): (.replace_paths // []) as $p | .after as $a | .before as $b | ($p | length) > 0 and ($a | type) == "object" and ($b | type) == "object" and all($p[]; . as $q | $a | getpath($q) | IN($me[])) and (($a | delpaths($p)) as $x | all($x | keys[]; . as $k | $x[$k] == $b[$k])); me as $me | {changes: ([.resource_changes // [] | .[] | select(.mode == "managed" and .change.actions != ["no-op"]) | select(.change | only_me($me) | not) | {address, type, actions: .change.actions}] | .[:500]), facts: ([.resource_changes // [] | .[] | select(.mode == "managed" and (.change.actions | any(. == "create" or . == "update")) and (.change.after | type == "object")) | .change.after as $a | {address, type, region: ([$a.location, $a.region] | map(strings) | first), tags: (if ["tags_all", "tags", "labels"] | any(. as $k | $a | has($k)) then ([$a.tags_all, $a.tags, $a.labels] | map(objects) | add // {} | keys | map(ascii_downcase) | .[:50]) else null end), size: ([$a.vm_size, $a.instance_type, $a.instance_class, $a.machine_type, $a.node_type, $a.sku_name, (($a.default_node_pool // [])[0]? | .vm_size?)] | map(strings) | first), tls: ([$a.min_tls_version, $a.minimum_tls_version, $a.minimal_tls_version, $a.ssl_minimal_tls_version_enforced] | map(strings) | first), acl: ([$a.network_acls // [] | .[]? | .default_action? | strings] | first), switches: (["allow_nested_items_to_be_public", "public_network_access_enabled", "block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets", "storage_encrypted", "encrypted", "at_rest_encryption_enabled", "transit_encryption_enabled", "https_traffic_only_enabled", "enable_https_traffic_only"] | map(. as $k | select($a[$k] | type == "boolean") | {key: $k, value: $a[$k]}) | from_entries)}] | .[:500])}' > plan-changes.json
+      - name: Fingerprint the plan
+        id: fingerprint
+        run: |-
+          if ! command -v jq > /dev/null; then
+            echo "::error title=Fingerprint the plan::jq is not on this runner, so the plan cannot be fingerprinted. Nothing was changed. Use a runner with jq."
+            exit 1
+          fi
+          plan_sha() {
+            if terraform show -json "$1" > tfplan.json && jq -ceS 'def me: [.prior_state // {} | .. | objects | select(.mode? == "data") | .type as $t | .values // {} | if $t == "azurerm_client_config" then .object_id, .client_id elif $t == "aws_caller_identity" then .arn, .user_id elif $t == "aws_iam_session_context" then .arn, .issuer_arn elif $t == "google_client_openid_userinfo" then .email else empty end | strings | select(length > 0)] | unique; def only_me($me): (.replace_paths // []) as $p | .after as $a | .before as $b | ($p | length) > 0 and ($a | type) == "object" and ($b | type) == "object" and all($p[]; . as $q | $a | getpath($q) | IN($me[])) and (($a | delpaths($p)) as $x | all($x | keys[]; . as $k | $x[$k] == $b[$k])); me as $me | [.resource_changes // [] | .[] | select(.mode == "managed" and .change.actions != ["no-op"]) | select(.change | only_me($me) | not) | {address, actions: .change.actions, after: (.change.after | walk(if type == "string" and IN($me[]) then "the identity signed in" else . end)), after_unknown: .change.after_unknown, replace_paths: .change.replace_paths}] | sort_by(.address)' tfplan.json > tfplan.reviewed; then
+              sha256sum < tfplan.reviewed | cut -d' ' -f1
+              rm -f tfplan.json tfplan.reviewed
+            else
+              rm -f tfplan.json tfplan.reviewed
+              echo "The plan could not be fingerprinted. Nothing was changed." >&2
+              return 1
+            fi
+          }
+          sha="$(plan_sha tfplan)" || exit 1
+          if [ -f plan-changes.json ]; then
+            jq -c --arg sha "$sha" '. + {sha256: $sha}' plan-changes.json > plan-changes.json.tmp && mv plan-changes.json.tmp plan-changes.json
+          fi
+          echo "plan_sha256=$sha" >> "$GITHUB_OUTPUT"
+          summary="$(terraform show -no-color tfplan | grep -E '^(Plan:|No changes\.)' || true)"
+          echo "The plan of dev: $sha. $summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "The plan of dev is $sha. Its apply applies only a plan with this fingerprint."
+      - name: Upload the plan’s changes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan-changes-dev
+          path: infra/plan-changes.json
+          if-no-files-found: ignore
+          retention-days: 30
+  release-dev:
+    name: Apply dev
+    runs-on: ubuntu-latest
+    needs:
+      - plan-dev
+    if: github.ref == 'refs/heads/main'
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 60
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: "true"
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - *a2
+      - name: Check the deployment freeze
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |-
+          ENVIRONMENT="${FREEZE_ENVIRONMENT:-}"
+          BASE="${ENVIRONMENT%-runs}"
+          NOW="$(date -u +%s)"
+          FROZEN=""
+          UNTIL=""
+          OPENED=""
+          STALE=""
+          READ=""
+          BROKEN=""
+          set -f
+          OLD_IFS="$IFS"
+          IFS=";"
+          for RECORD in ${DEPLOY_FREEZE:-}; do
+            IFS=","
+            set -- $RECORD
+            IFS=";"
+            case "$1" in until) TIMES="${2:-x}" ;; open) TIMES="${3:-x}" ;; freeze) TIMES="${3:-x}${4:-x}" ;; *) TIMES=x ;; esac
+            case "$TIMES" in *[!0-9]*) BROKEN=yes; continue ;; esac
+            READ=yes
+            if [ "$1" = until ]; then if [ "$NOW" -ge "$2" ]; then STALE=yes; fi; continue; fi
+            case "|$2|" in *"|$ENVIRONMENT|"*|*"|$BASE|"*|*"|*|"*) ;; *) continue ;; esac
+            if [ "$1" = freeze ] && [ "$NOW" -ge "$3" ] && [ "$NOW" -lt "$4" ]; then FROZEN="$5"; UNTIL="$4"; fi
+            if [ "$1" = open ] && [ "$NOW" -lt "$3" ]; then OPENED="$4"; fi
+          done
+          IFS="$OLD_IFS"
+          if [ -n "${DEPLOY_FREEZE:-}" ] && { [ -n "$BROKEN" ] || [ -z "$READ" ]; }; then echo "Deployments are frozen for $ENVIRONMENT: DEPLOY_FREEZE cannot be read, so nothing was deployed. Select Send to the repository under Health, Approvals, Freeze windows."; exit 1; fi
+          if [ -n "$STALE" ]; then echo "The deployment freeze list is out of date: select Send to the repository under Health, Approvals, Freeze windows."; fi
+          if [ -z "$FROZEN" ]; then echo "No deployment freeze for $ENVIRONMENT"; exit 0; fi
+          if [ -n "$OPENED" ]; then echo "Emergency exception: $ENVIRONMENT opened by $OPENED during $FROZEN"; exit 0; fi
+          UNTIL_TEXT="$(date -u -d "@$UNTIL" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$UNTIL seconds since 1970 UTC")"
+          echo "Deployments are frozen for $ENVIRONMENT: $FROZEN, until $UNTIL_TEXT. Nothing was deployed. Deploy after the freeze, or ask an owner or admin for an emergency exception."
+          exit 1
+      - name: Check the settings
+        env:
+          SETTING_TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          SETTING_TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          SETTING_AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          SETTING_AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          SETTING_AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |-
+          MISSING=""
+          [ -n "${SETTING_TF_STATE_RESOURCE_GROUP:-}" ] || MISSING="$MISSING TF_STATE_RESOURCE_GROUP"
+          [ -n "${SETTING_TF_STATE_STORAGE_ACCOUNT:-}" ] || MISSING="$MISSING TF_STATE_STORAGE_ACCOUNT"
+          [ -n "${SETTING_AZURE_CLIENT_ID:-}" ] || MISSING="$MISSING AZURE_CLIENT_ID"
+          [ -n "${SETTING_AZURE_TENANT_ID:-}" ] || MISSING="$MISSING AZURE_TENANT_ID"
+          [ -n "${SETTING_AZURE_SUBSCRIPTION_ID:-}" ] || MISSING="$MISSING AZURE_SUBSCRIPTION_ID"
+          if [ -n "$MISSING" ]; then
+            echo "::error title=Set up needed::These settings are not set:$MISSING. Nothing was planned or changed. Open the project’s Infrastructure step and select Set it up for me on Roles, or on Pull request while the plan is not confirmed (where it does not show yet, the page says how to have it): it creates what your cloud and GitHub lack, saves these settings and runs this again."
+            exit 1
+          fi
+          echo "Every setting this job reads is set"
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: terraform init
+        run: |-
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=docker-gs-pi-dev.tfstate" \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true"
+      - name: terraform validate
+        run: terraform validate
+      - name: terraform plan
+        run: terraform plan -input=false -out=tfplan -var-file=env/dev.tfvars
+      - name: Check the plan is the approved one
+        run: |-
+          # Check the plan is the approved one: dev applies only the plan its reviewers approved.
+          if ! command -v jq > /dev/null; then
+            echo "::error title=Check the plan is the approved one::jq is not on this runner, so the plan cannot be fingerprinted. Nothing was changed. Use a runner with jq."
+            exit 1
+          fi
+          plan_sha() {
+            if terraform show -json "$1" > tfplan.json && jq -ceS 'def me: [.prior_state // {} | .. | objects | select(.mode? == "data") | .type as $t | .values // {} | if $t == "azurerm_client_config" then .object_id, .client_id elif $t == "aws_caller_identity" then .arn, .user_id elif $t == "aws_iam_session_context" then .arn, .issuer_arn elif $t == "google_client_openid_userinfo" then .email else empty end | strings | select(length > 0)] | unique; def only_me($me): (.replace_paths // []) as $p | .after as $a | .before as $b | ($p | length) > 0 and ($a | type) == "object" and ($b | type) == "object" and all($p[]; . as $q | $a | getpath($q) | IN($me[])) and (($a | delpaths($p)) as $x | all($x | keys[]; . as $k | $x[$k] == $b[$k])); me as $me | [.resource_changes // [] | .[] | select(.mode == "managed" and .change.actions != ["no-op"]) | select(.change | only_me($me) | not) | {address, actions: .change.actions, after: (.change.after | walk(if type == "string" and IN($me[]) then "the identity signed in" else . end)), after_unknown: .change.after_unknown, replace_paths: .change.replace_paths}] | sort_by(.address)' tfplan.json > tfplan.reviewed; then
+              sha256sum < tfplan.reviewed | cut -d' ' -f1
+              rm -f tfplan.json tfplan.reviewed
+            else
+              rm -f tfplan.json tfplan.reviewed
+              echo "The plan could not be fingerprinted. Nothing was changed." >&2
+              return 1
+            fi
+          }
+          approved="${APPROVED_PLAN_SHA256:-}"
+          if ! echo "$approved" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error title=Check the plan is the approved one::No approved plan reached this job. Nothing was changed. Run the pipeline again for dev: it plans again, and the new plan is reviewed and approved before it applies."
+            exit 1
+          fi
+          sha="$(plan_sha tfplan)" || exit 1
+          if [ "$sha" != "$approved" ]; then
+            echo "The approved plan of dev was $approved. Planned again now, it is $sha: the cloud or the state changed since it was reviewed."
+            echo "::error title=Check the plan is the approved one::This is not the plan that was approved. Nothing was changed. Run the pipeline again for dev: it plans again, and the new plan is reviewed and approved before it applies."
+            exit 1
+          fi
+          echo "This is the approved plan of dev: $sha."
+        env:
+          APPROVED_PLAN_SHA256: ${{ needs.plan-dev.outputs.plan_sha256 }}
+      - name: Check the plan against your policies
+        run: |-
+          # Check the plan against your policies: the plan applies only when your policies allow it.
+          ROOT="${GITHUB_WORKSPACE:-${CI_PROJECT_DIR:-${BUILD_SOURCESDIRECTORY:-${WORKSPACE:-$(pwd)}}}}"
+          if [ -s "$ROOT/.github/policy/plan.list" ]; then
+            POLICIES=""
+            while IFS= read -r p; do if [ -n "$p" ]; then POLICIES="$POLICIES -p $p"; fi; done < "$ROOT/.github/policy/plan.list"
+            terraform show -json tfplan > tfplan.policy.json
+            case "$PWD" in "$ROOT") INPUT=tfplan.policy.json ;; *) INPUT="${PWD#"$ROOT"/}/tfplan.policy.json" ;; esac
+            if docker info > /dev/null 2>&1; then
+              ISOLATION="a container with no network"
+              run_policies() { timeout 300 docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -v "$ROOT:/project:ro" -w /project openpolicyagent/conftest:v0.70.1@sha256:82f23e0e1f3faf2f3798f4b1974676c1aed96b05c6656ec6820435c31867c532 test --all-namespaces --no-color "$@"; }
+            else
+              case "$(uname -m)" in aarch64|arm64) ARCH=arm64; SUM=8eb914755cb1b3c610d557019d5f373d5528b366ba706961d1a23f2ec55eab57 ;; *) ARCH=x86_64; SUM=613d124b8f6c1f3cee890491f7ab19114cca5a2102ca47cb2e6c35b4c23f9c8a ;; esac
+              BIN_DIR="${TMPDIR:-/tmp}/conftest-0.70.1"
+              if [ ! -x "$BIN_DIR/conftest" ]; then
+                mkdir -p "$BIN_DIR"
+                URL="https://github.com/open-policy-agent/conftest/releases/download/v0.70.1/conftest_0.70.1_Linux_$ARCH.tar.gz"
+                if command -v curl > /dev/null 2>&1; then GET="curl -sSfL -o"; else GET="wget -q -O"; fi
+                if ! $GET "$BIN_DIR/conftest.tar.gz" "$URL" || ! echo "$SUM  $BIN_DIR/conftest.tar.gz" | sha256sum -c - > /dev/null; then echo "::error title=Policies::conftest could not be downloaded, or its checksum did not match. Nothing was changed."; exit 1; fi
+                tar -xzf "$BIN_DIR/conftest.tar.gz" -C "$BIN_DIR" conftest
+              fi
+              if unshare -rn true > /dev/null 2>&1; then
+                ISOLATION="a network namespace of its own, with no network"
+                run_policies() { (cd "$ROOT" && timeout 300 unshare -rn "$BIN_DIR/conftest" test --all-namespaces --no-color "$@"); }
+              else
+                ISOLATION="no built-in that reaches a network, checked when each policy was saved"
+                run_policies() { (cd "$ROOT" && timeout 300 "$BIN_DIR/conftest" test --all-namespaces --no-color "$@"); }
+              fi
+            fi
+            echo "Policies isolation: $ISOLATION"
+            OUT="$(mktemp)"
+            # Word splitting of POLICIES is wanted: each is -p and a path without spaces.
+            if run_policies $POLICIES "$INPUT" > "$OUT" 2>&1; then STATUS=0; else STATUS=$?; fi
+            rm -f tfplan.policy.json
+            head -c 200000 "$OUT"
+            rm -f "$OUT"
+            echo "Policies ran: $(printf '%s' "$POLICIES" | grep -o ' -p ' | wc -l | tr -d ' ') on the plan"
+            if [ "$STATUS" -eq 124 ]; then echo "::error title=Policies::Your policies took longer than 5 minutes. Nothing was changed."; exit 1; fi
+            if [ "$STATUS" -ne 0 ]; then echo "::error title=Policies::Your policies denied this: see what each policy says above. Nothing was changed."; exit 1; fi
+          else
+            echo "No policies for plans: nothing to check"
+          fi
+      - name: Stop before data loss
+        run: |-
+          # Stop before data loss: a plan that destroys or replaces a data store applies only when a
+          # manual run says so: type dev in confirm_data_loss.
+          terraform show -no-color tfplan > tfplan.txt
+          lost="$(grep -E '^ *# [^ ]+( \(deposed object [^)]+\))? (will be destroyed|must be replaced|will be replaced, as requested|is tainted, so must be replaced)$' tfplan.txt | sed -E 's/^ *# ([^ ]+).*$/\1/' | grep -E '(^|\.)(alicloud_db_database|alicloud_db_instance|alicloud_kms_secret|alicloud_oss_bucket|aws_db_instance|aws_elasticache_replication_group|aws_msk_serverless_cluster|aws_s3_bucket|aws_secretsmanager_secret|aws_secretsmanager_secret_version|aws_sqs_queue|azurerm_cosmosdb_account|azurerm_cosmosdb_mongo_database|azurerm_eventhub|azurerm_eventhub_namespace|azurerm_key_vault|azurerm_key_vault_secret|azurerm_mssql_database|azurerm_mssql_server|azurerm_mysql_flexible_database|azurerm_mysql_flexible_server|azurerm_postgresql_flexible_server|azurerm_postgresql_flexible_server_database|azurerm_redis_cache|azurerm_servicebus_namespace|azurerm_servicebus_queue|azurerm_storage_account|azurerm_storage_container|digitalocean_database_cluster|digitalocean_database_db|digitalocean_spaces_bucket|google_pubsub_subscription|google_pubsub_topic|google_redis_instance|google_secret_manager_secret|google_secret_manager_secret_version|google_sql_database|google_sql_database_instance|google_storage_bucket|ibm_cos_bucket|ibm_database|ibm_resource_instance|ibm_sm_arbitrary_secret|oci_kms_vault|oci_mysql_mysql_db_system|oci_objectstorage_bucket|oci_psql_db_system|oci_vault_secret|openstack_objectstorage_container_v1)\.[A-Za-z_][A-Za-z0-9_-]*(\[[^]]*\])?$' || true)"
+          rm -f tfplan.txt
+          if [ -n "$lost" ]; then
+            if [ "${CONFIRM_DATA_LOSS:-}" = "dev" ]; then
+              echo "Going ahead, as confirmed for dev. This destroys or replaces these data stores, and their data:"
+              echo "$lost" | sed 's/^/  - /'
+            else
+              echo "::error title=Stop before data loss::This would destroy or replace data stores in dev: $(echo "$lost" | tr '\n' ' ')Nothing was changed."
+              echo "Stopped before data loss in dev. This plan would destroy or replace:"
+              echo "$lost" | sed 's/^/  - /'
+              echo "Nothing was changed. If you mean it, run this pipeline by hand for dev and type dev in confirm_data_loss."
+              exit 1
+            fi
+          fi
+        env:
+          CONFIRM_DATA_LOSS: ${{ inputs.confirm_data_loss }}
+      - name: terraform apply (saved plan)
+        run: terraform apply -input=false tfplan
